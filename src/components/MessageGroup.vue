@@ -60,7 +60,7 @@ defineProps<{ group: Group }>()
 
                 <div class="att-info">
                   {{ formatSize(att.size) }}
-                  <span v-if="att.status === 'failed'" class="has-text-danger">· not available</span>
+                  <span v-if="att.status === 'failed'" class="has-text-danger">· {{ att.error ?? 'not available' }}</span>
                 </div>
               </div>
             </div>

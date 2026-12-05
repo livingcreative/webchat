@@ -1,14 +1,16 @@
 // Peer-to-peer file transfer over an RTCDataChannel.
 //
-// Signaling goes through the chat server's WebSocket:
+// Each download is its own transfer, id `transferId(receiver, attachment)`, so several people
+// can fetch the same attachment at once. Signaling goes through the chat server's WebSocket:
 //   receiver -> webrtc-start          server -> owner: webrtc-request
 //   owner    -> webrtc-description (offer)   relayed to the receiver
 //   receiver -> webrtc-description (answer)  relayed to the owner
+//   receiver -> webrtc-done          (or either side -> webrtc-failed, relayed to the other)
 //
 // This demo is meant for one local network, so there are no STUN/TURN servers and no
 // trickle ICE: each side waits until its (local) ICE candidates are gathered and sends
 // them inside its one description.
-import type { Attachment } from './protocol.ts'
+import { transferId, type Attachment } from './protocol.ts'
 import * as socket from './socket.ts'
 
 const CHUNK_SIZE = 16 * 1024 // safe message size across browsers
@@ -49,63 +51,70 @@ async function sendLocalDescription(pc: RTCPeerConnection, uid: string) {
   socket.send({ type: 'webrtc-description', uid, desc: pc.localDescription!.toJSON() })
 }
 
-/** Owner side: sends `file` to whoever requested transfer `uid`. */
+/** Owner side: sends `file` to whoever requested transfer `uid` (one call per receiver). */
 export async function sendFile(uid: string, file: File) {
   const pc = new RTCPeerConnection()
   const channel = pc.createDataChannel('file')
   channel.binaryType = 'arraybuffer'
   channel.bufferedAmountLowThreshold = MAX_BUFFERED / 2
 
-  try {
-    const answer = socket.waitFor('webrtc-description', uid)
-    await sendLocalDescription(pc, uid)
-    await pc.setRemoteDescription((await answer).desc)
+  const failure = watchFailure(uid)
+  const answer = socket.waitFor('webrtc-description', uid)
+  answer.catch(() => {}) // awaited below, unless the transfer fails first
 
-    if (channel.readyState !== 'open') await nextEvent(channel, 'open')
+  try {
+    await failure.race(sendLocalDescription(pc, uid))
+    await pc.setRemoteDescription((await failure.race(answer)).desc)
+
+    if (channel.readyState !== 'open') await failure.race(nextEvent(channel, 'open'))
 
     for (let offset = 0; offset < file.size; offset += CHUNK_SIZE) {
       if (channel.bufferedAmount > MAX_BUFFERED) {
-        await nextEvent(channel, 'bufferedamountlow')
+        await failure.race(nextEvent(channel, 'bufferedamountlow'))
       }
       channel.send(await file.slice(offset, offset + CHUNK_SIZE).arrayBuffer())
     }
 
     // The receiver closes the connection once it has every byte.
-    if (channel.readyState !== 'closed') await nextEvent(channel, 'close', 60_000)
+    if (channel.readyState !== 'closed') await failure.race(nextEvent(channel, 'close', 60_000))
+  } catch (error) {
+    reportFailure(uid, error)
+    throw error
   } finally {
+    failure.stop()
+    socket.cancelWait('webrtc-description', uid)
     pc.close()
   }
 }
 
-/** Receiver side: asks `ownerId` for `attachment` and resolves with its contents. */
-export async function receiveFile(attachment: Attachment, ownerId: string): Promise<Blob> {
+/** Receiver side (user `myId`): asks `ownerId` for `attachment` and resolves with its contents. */
+export async function receiveFile(attachment: Attachment, ownerId: string, myId: string): Promise<Blob> {
   if (attachment.size === 0) return new Blob([])
 
-  const uid = attachment.id
+  const uid = transferId(myId, attachment.id)
+  const failure = watchFailure(uid)
   const offer = socket.waitFor('webrtc-description', uid)
-  offer.catch(() => {}) // handled below; avoids an unhandled rejection if we never get there
-
+  offer.catch(() => {}) // awaited below, unless the transfer fails first
   const accept = socket.waitFor('webrtc-accept', uid)
-  socket.send({ type: 'webrtc-start', user: ownerId, uid })
-
-  if ((await accept).result !== 'accepted') {
-    socket.cancelWait('webrtc-description', uid)
-    throw new Error('The owner of this file is not online')
-  }
 
   const pc = new RTCPeerConnection()
   try {
+    socket.send({ type: 'webrtc-start', uid, user: ownerId, attachment: attachment.id })
+    if ((await accept).result !== 'accepted') {
+      throw new RemoteFailure('The owner of this file is not online')
+    }
+
     const incoming = new Promise<RTCDataChannel>(resolve => {
       pc.ondatachannel = event => resolve(event.channel)
     })
 
-    await pc.setRemoteDescription((await offer).desc)
-    await sendLocalDescription(pc, uid)
+    await pc.setRemoteDescription((await failure.race(offer)).desc)
+    await failure.race(sendLocalDescription(pc, uid))
 
-    const channel = await withTimeout(incoming, 'data channel')
+    const channel = await failure.race(withTimeout(incoming, 'data channel'))
     channel.binaryType = 'arraybuffer'
 
-    return await new Promise<Blob>((resolve, reject) => {
+    const blob = await failure.race(new Promise<Blob>((resolve, reject) => {
       const chunks: ArrayBuffer[] = []
       let received = 0
 
@@ -115,8 +124,41 @@ export async function receiveFile(attachment: Attachment, ownerId: string): Prom
         if (received >= attachment.size) resolve(new Blob(chunks))
       }
       channel.onclose = () => reject(new Error('Connection closed before the file arrived'))
-    })
+    }))
+
+    socket.send({ type: 'webrtc-done', uid })
+    return blob
+  } catch (error) {
+    reportFailure(uid, error)
+    throw error
   } finally {
+    failure.stop()
+    socket.cancelWait('webrtc-description', uid)
     pc.close()
   }
+}
+
+/** The other side (or the server) ended the transfer; no need to tell them. */
+class RemoteFailure extends Error {
+  override name = 'RemoteFailure'
+}
+
+/** Rejects `race`d steps as soon as the other side reports `webrtc-failed` for `uid`. */
+function watchFailure(uid: string) {
+  const failed = socket.waitFor('webrtc-failed', uid, null).then(message => {
+    throw new RemoteFailure(message.reason)
+  })
+  failed.catch(() => {}) // only matters while something races against it
+
+  return {
+    race: <T>(step: Promise<T>) => Promise.race([step, failed]),
+    stop: () => socket.cancelWait('webrtc-failed', uid)
+  }
+}
+
+/** Tells the other side we gave up, so it doesn't wait for a timeout. */
+function reportFailure(uid: string, error: unknown) {
+  if (error instanceof RemoteFailure) return
+  const reason = error instanceof Error ? error.message : 'Transfer failed'
+  socket.send({ type: 'webrtc-failed', uid, reason })
 }

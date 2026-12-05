@@ -2,7 +2,7 @@
 import type { ClientMessage, ServerMessage } from './protocol.ts'
 
 type WithUid = Extract<ServerMessage, { uid: string }>
-type Waiter = { resolve: (message: ServerMessage) => void; reject: (error: Error) => void; timer: number }
+type Waiter = { resolve: (message: ServerMessage) => void; reject: (error: Error) => void; timer?: number }
 
 let socket: WebSocket | null = null
 const waiters = new Map<string, Waiter>()
@@ -58,11 +58,12 @@ export function send(message: ClientMessage) {
 /**
  * Resolves with the next `type` message for `uid`.
  * Call it before sending whatever triggers the reply, so the reply can't arrive first.
+ * Pass `timeoutMs = null` to wait until the reply arrives or `cancelWait` is called.
  */
-export function waitFor<T extends WithUid['type']>(type: T, uid: string, timeoutMs = 15_000) {
+export function waitFor<T extends WithUid['type']>(type: T, uid: string, timeoutMs: number | null = 15_000) {
   const key = `${type}:${uid}`
   return new Promise<Extract<ServerMessage, { type: T }>>((resolve, reject) => {
-    const timer = window.setTimeout(() => {
+    const timer = timeoutMs === null ? undefined : window.setTimeout(() => {
       waiters.delete(key)
       reject(new Error(`Timed out waiting for ${type}`))
     }, timeoutMs)

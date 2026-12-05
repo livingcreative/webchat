@@ -17,6 +17,8 @@ export type AttachmentStatus = 'remote' | 'downloading' | 'done' | 'failed'
 export interface UiAttachment extends Attachment {
   status: AttachmentStatus
   url?: string
+  /** Why the last download failed. */
+  error?: string
 }
 
 export interface UiMessage {
@@ -93,9 +95,12 @@ function onServerMessage(message: ServerMessage) {
       break
 
     case 'webrtc-request': {
-      const file = published.get(message.uid)
+      const file = published.get(message.attachment)
       if (file) {
         sendFile(message.uid, file).catch(error => console.warn('File send failed:', error))
+      } else {
+        // e.g. an attachment from an earlier session under the same nickname
+        socket.send({ type: 'webrtc-failed', uid: message.uid, reason: 'The file is no longer available' })
       }
       break
     }
@@ -150,14 +155,17 @@ export function sendMessage(text: string, files: PendingFile[]) {
 
 /** Fetches `att` from its owner over WebRTC. */
 export async function download(att: UiAttachment, ownerId: string) {
-  if (att.status === 'downloading' || att.status === 'done') return
+  const me = state.me
+  if (!me || att.status === 'downloading' || att.status === 'done') return
 
   att.status = 'downloading'
+  att.error = undefined
   try {
-    att.url = objectUrl(await receiveFile(att, ownerId))
+    att.url = objectUrl(await receiveFile(att, ownerId, me.id))
     att.status = 'done'
   } catch (error) {
     console.warn('Download failed:', error)
+    att.error = error instanceof Error ? error.message : 'Download failed'
     att.status = 'failed'
   }
 }
